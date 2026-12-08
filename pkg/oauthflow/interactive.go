@@ -58,6 +58,15 @@ func (i *InteractiveIDTokenGetter) openURL(url string) error {
 	if i.BrowserOpener != nil {
 		return i.BrowserOpener(url)
 	}
+	// browser.OpenURL writes the launcher output (for example "Opening in
+	// existing browser session.") to browser.Stdout and browser.Stderr, which
+	// default to os.Stdout. Point them at the getter output so that text cannot
+	// corrupt piped or redirected stdout.
+	stdout, stderr := browser.Stdout, browser.Stderr
+	browser.Stdout, browser.Stderr = i.GetOutput(), i.GetOutput()
+	defer func() {
+		browser.Stdout, browser.Stderr = stdout, stderr
+	}()
 	return browserOpener(url)
 }
 
