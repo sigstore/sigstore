@@ -17,8 +17,12 @@ package oauthflow
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/pkg/browser"
 )
 
 func TestInteractiveFlow_IO(t *testing.T) {
@@ -82,6 +86,32 @@ func TestOpenURL(t *testing.T) {
 		}
 		if gotURL != "https://example.com/default" {
 			t.Errorf("default opener got url %q, want %q", gotURL, "https://example.com/default")
+		}
+	})
+
+	t.Run("default opener output goes to getter output", func(t *testing.T) {
+		// browser.OpenURL writes command output to browser.Stdout and
+		// browser.Stderr, which default to os.Stdout. An opener that writes
+		// there must not touch the process stdout.
+		var out bytes.Buffer
+		oldOpener := browserOpener
+		browserOpener = func(string) error {
+			fmt.Fprintln(browser.Stdout, "Opening in existing browser session.")
+			return nil
+		}
+		defer func() { browserOpener = oldOpener }()
+		oldStdout, oldStderr := browser.Stdout, browser.Stderr
+		defer func() { browser.Stdout, browser.Stderr = oldStdout, oldStderr }()
+
+		f := &InteractiveIDTokenGetter{Output: &out}
+		if err := f.openURL("https://example.com/writers"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out.String(), "Opening in existing browser session.") {
+			t.Errorf("browser output did not reach getter output, got %q", out.String())
+		}
+		if browser.Stdout != oldStdout || browser.Stderr != oldStderr {
+			t.Error("browser writers were not restored")
 		}
 	})
 }
