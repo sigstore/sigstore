@@ -450,6 +450,9 @@ func TestMLDSAUnsupportedOptions(t *testing.T) {
 	err = sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithContext(ctx), options.WithRemoteVerification(true), options.WithCryptoSignerOpts(&mldsa.Options{Context: "non-empty"}))
 	assert.Error(t, err)
 
+	err = sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithContext(ctx), options.WithCryptoSignerOpts(&mldsa.Options{Context: "non-empty"}))
+	assert.ErrorContains(t, err, "non-empty context is not supported")
+
 	// CryptoSigner.Sign must reject non-empty context, non-zero hash, MLDSAMu, and nil message
 	cs, _, err := sv.CryptoSigner(ctx, nil)
 	require.NoError(t, err)

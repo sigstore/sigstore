@@ -20,9 +20,11 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"hash/crc32"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +33,7 @@ import (
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
+	"github.com/sigstore/sigstore/pkg/signature/options"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
@@ -129,8 +132,9 @@ func TestOptionsWork(_ *testing.T) {
 type fakeKMSServer struct {
 	kmspb.UnimplementedKeyManagementServiceServer
 
-	privKey *ecdsa.PrivateKey
-	pubPEM  string
+	privKey  *ecdsa.PrivateKey
+	mldsaKey *mldsa.PrivateKey // if set, used instead of privKey
+	pubPEM   string
 
 	mu    sync.Mutex
 	delay time.Duration
@@ -180,6 +184,13 @@ func newFakeKMSServer(t *testing.T) (*fakeKMSServer, *grpc.ClientConn) {
 	return srv, conn
 }
 
+func (f *fakeKMSServer) algorithm() kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm {
+	if f.mldsaKey != nil {
+		return kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65
+	}
+	return kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256
+}
+
 func (f *fakeKMSServer) resetCounts() {
 	f.getCryptoKeyCalls.Store(0)
 	f.getCryptoKeyVersionCalls.Store(0)
@@ -224,7 +235,7 @@ func (f *fakeKMSServer) GetCryptoKeyVersion(_ context.Context, req *kmspb.GetCry
 	}
 	return &kmspb.CryptoKeyVersion{
 		Name:      req.GetName(),
-		Algorithm: kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256,
+		Algorithm: f.algorithm(),
 		State:     kmspb.CryptoKeyVersion_ENABLED,
 	}, nil
 }
@@ -238,7 +249,7 @@ func (f *fakeKMSServer) ListCryptoKeyVersions(_ context.Context, req *kmspb.List
 		CryptoKeyVersions: []*kmspb.CryptoKeyVersion{
 			{
 				Name:      req.GetParent() + "/cryptoKeyVersions/1",
-				Algorithm: kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256,
+				Algorithm: f.algorithm(),
 				State:     kmspb.CryptoKeyVersion_ENABLED,
 			},
 		},
@@ -253,13 +264,19 @@ func (f *fakeKMSServer) GetPublicKey(_ context.Context, req *kmspb.GetPublicKeyR
 	return &kmspb.PublicKey{
 		Name:      req.GetName(),
 		Pem:       f.pubPEM,
-		Algorithm: kmspb.CryptoKeyVersion_EC_SIGN_P256_SHA256,
+		Algorithm: f.algorithm(),
 	}, nil
 }
 
 func (f *fakeKMSServer) AsymmetricSign(_ context.Context, req *kmspb.AsymmetricSignRequest) (*kmspb.AsymmetricSignResponse, error) {
 	f.asymmetricSignCalls.Add(1)
-	sig, err := ecdsa.SignASN1(rand.Reader, f.privKey, req.GetDigest().GetSha256())
+	var sig []byte
+	var err error
+	if f.mldsaKey != nil {
+		sig, err = f.mldsaKey.Sign(nil, req.GetData(), nil)
+	} else {
+		sig, err = ecdsa.SignASN1(rand.Reader, f.privKey, req.GetDigest().GetSha256())
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "signing failed: %v", err)
 	}
@@ -268,7 +285,8 @@ func (f *fakeKMSServer) AsymmetricSign(_ context.Context, req *kmspb.AsymmetricS
 		Name:                 req.GetName(),
 		Signature:            sig,
 		SignatureCrc32C:      wrapperspb.Int64(int64(crc)),
-		VerifiedDigestCrc32C: true,
+		VerifiedDigestCrc32C: f.mldsaKey == nil,
+		VerifiedDataCrc32C:   f.mldsaKey != nil,
 	}, nil
 }
 
@@ -458,4 +476,59 @@ func TestSingleflightErrorPropagationAndRecovery(t *testing.T) {
 	if err := sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader([]byte("recovered payload"))); err != nil {
 		t.Fatalf("VerifySignature() after recovery unexpected error: %v", err)
 	}
+}
+
+func TestMLDSAContext(t *testing.T) {
+	srv, conn := newFakeKMSServer(t)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey() failed: %v", err)
+	}
+	pubPEM, err := cryptoutils.MarshalPublicKeyToPEM(key.PublicKey())
+	if err != nil {
+		t.Fatalf("MarshalPublicKeyToPEM() failed: %v", err)
+	}
+	srv.mldsaKey, srv.pubPEM = key, string(pubPEM)
+
+	ctx := context.Background()
+	ref := "gcpkms://projects/pp/locations/ll/keyRings/rr/cryptoKeys/kk/cryptoKeyVersions/1"
+	sv, err := LoadSignerVerifier(ctx, ref, option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatalf("LoadSignerVerifier() unexpected error: %v", err)
+	}
+	signer, _, err := sv.CryptoSigner(ctx, nil)
+	if err != nil {
+		t.Fatalf("CryptoSigner() unexpected error: %v", err)
+	}
+
+	msg := []byte("hello sigstore")
+	emptyContext := &mldsa.Options{}
+	nonEmptyContext := &mldsa.Options{Context: "ctx"}
+	wantRejected := func(name string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "non-empty context is not supported") {
+			t.Errorf("%s: expected error containing 'non-empty context is not supported', got %v", name, err)
+		}
+	}
+
+	_, err = sv.SignMessage(bytes.NewReader(msg), options.WithCryptoSignerOpts(nonEmptyContext))
+	wantRejected("SignMessage", err)
+	_, err = signer.Sign(nil, msg, nonEmptyContext)
+	wantRejected("CryptoSigner.Sign", err)
+	if got := srv.asymmetricSignCalls.Load(); got != 0 {
+		t.Errorf("AsymmetricSign calls = %d, want 0", got)
+	}
+
+	if _, err := signer.Sign(nil, msg, emptyContext); err != nil {
+		t.Errorf("CryptoSigner.Sign() unexpected error with empty context: %v", err)
+	}
+	sig, err := sv.SignMessage(bytes.NewReader(msg), options.WithCryptoSignerOpts(emptyContext))
+	if err != nil {
+		t.Fatalf("SignMessage() unexpected error with empty context: %v", err)
+	}
+	if err := sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithCryptoSignerOpts(emptyContext)); err != nil {
+		t.Errorf("VerifySignature() unexpected error with empty context: %v", err)
+	}
+
+	wantRejected("VerifySignature", sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithCryptoSignerOpts(nonEmptyContext)))
 }

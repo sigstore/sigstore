@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,9 +158,24 @@ func (c PluginClient) PublicKey(opts ...signature.PublicKeyOption) (crypto.Publi
 	return cryptoutils.UnmarshalPEMToPublicKey(resp.PublicKey.PublicKeyPEM)
 }
 
+func rejectMLDSAContext(opts crypto.SignerOpts) error {
+	if mldsaOpts, ok := opts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return errors.New("non-empty context is not supported; use empty context for consistency across backends")
+	}
+	return nil
+}
+
 // SignMessage calls and returns the plugin's implementation of SignMessage().
 // If the opts contain a context, then it will be used with the Cmd.
+// Non-empty ML-DSA contexts are rejected because the plugin protocol has no field for them.
 func (c PluginClient) SignMessage(message io.Reader, opts ...signature.SignOption) ([]byte, error) {
+	var signerOpts crypto.SignerOpts
+	for _, opt := range opts {
+		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if err := rejectMLDSAContext(signerOpts); err != nil {
+		return nil, err
+	}
 	args := &common.MethodArgs{
 		MethodName: common.SignMessageMethodName,
 		SignMessage: &common.SignMessageArgs{
@@ -180,7 +196,15 @@ func (c PluginClient) SignMessage(message io.Reader, opts ...signature.SignOptio
 
 // VerifySignature calls and returns the plugin's implementation of VerifySignature().
 // If the opts contain a context, then it will be used with the Cmd.
+// Non-empty ML-DSA contexts are rejected.
 func (c PluginClient) VerifySignature(signature, message io.Reader, opts ...signature.VerifyOption) error {
+	var signerOpts crypto.SignerOpts
+	for _, opt := range opts {
+		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if err := rejectMLDSAContext(signerOpts); err != nil {
+		return err
+	}
 	// signatures won't be larger than 1MB, so it's fine to read the entire content into memory.
 	signatureBytes, err := io.ReadAll(signature)
 	if err != nil {
@@ -224,7 +248,7 @@ func (c PluginClient) CryptoSigner(ctx context.Context, errFunc func(error)) (cr
 func (c CryptoSigner) Sign(_ io.Reader, digest []byte, cryptoSignerOpts crypto.SignerOpts) (sig []byte, err error) {
 	emptyMessage := bytes.NewReader([]byte(""))
 	opts := []signature.SignOption{
-		options.WithCryptoSignerOpts(cryptoSignerOpts.HashFunc()),
+		options.WithCryptoSignerOpts(cryptoSignerOpts),
 		options.WithDigest(digest),
 		// the client's initializing ctx should not be used in calls to its methods.
 	}
