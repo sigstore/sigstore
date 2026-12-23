@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 
+	v1 "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore/pkg/signature/options"
 	sigpayload "github.com/sigstore/sigstore/pkg/signature/payload"
 )
@@ -61,6 +62,18 @@ func VerifyImageSignature(signer SignerVerifier, payload, signature []byte) (ima
 // that can be retrieved from the algorithm details.
 func GetOptsFromAlgorithmDetails(algorithmDetails AlgorithmDetails, opts ...LoadOption) []LoadOption {
 	res := []LoadOption{options.WithHash(algorithmDetails.hashType)}
+	// The key type and hash alone do not say whether an RSA key is PSS or
+	// PKCS1v15 encoded, or whether an ED25519 key is used with PureEd25519 or
+	// Ed25519ph, so those come from the algorithm itself. Caller-supplied
+	// options are appended after and still take precedence.
+	switch algorithmDetails.knownAlgorithm {
+	case v1.PublicKeyDetails_PKIX_RSA_PSS_2048_SHA256,
+		v1.PublicKeyDetails_PKIX_RSA_PSS_3072_SHA256,
+		v1.PublicKeyDetails_PKIX_RSA_PSS_4096_SHA256:
+		res = append(res, options.WithRSAPSS(&rsa.PSSOptions{Hash: algorithmDetails.hashType}))
+	case v1.PublicKeyDetails_PKIX_ED25519_PH:
+		res = append(res, options.WithED25519ph())
+	}
 	for _, opt := range opts {
 		var useED25519ph bool
 		var rsaPSSOptions *rsa.PSSOptions
