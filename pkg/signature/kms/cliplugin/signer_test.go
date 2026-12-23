@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"io"
@@ -529,4 +530,61 @@ func TestPluginClient(t *testing.T) {
 			t.Errorf("expected context.Canceled error, got %v", err)
 		}
 	})
+}
+
+func TestMLDSAContext(t *testing.T) {
+	t.Parallel()
+
+	output, err := json.Marshal(&common.PluginResp{
+		SignMessage:     &common.SignMessageResp{Signature: testSignatureBytes},
+		VerifySignature: &common.VerifySignatureResp{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invocations := 0
+	makeCmdFunc := func(_ context.Context, _ io.Reader, _ io.Writer, _ string, _ ...string) cmd {
+		return testCmd{outputFunc: func() ([]byte, error) {
+			invocations++
+			return output, nil
+		}}
+	}
+	client := newPluginClient(testExecutable, &common.InitOptions{}, makeCmdFunc)
+	var errFuncErr error
+	signer, _, err := client.CryptoSigner(context.Background(), func(err error) { errFuncErr = err })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := map[string]func(opts crypto.SignerOpts) error{
+		"SignMessage": func(opts crypto.SignerOpts) error {
+			_, err := client.SignMessage(bytes.NewReader(testMessageBytes), options.WithCryptoSignerOpts(opts))
+			return err
+		},
+		"VerifySignature": func(opts crypto.SignerOpts) error {
+			return client.VerifySignature(bytes.NewReader(testSignatureBytes), bytes.NewReader(testMessageBytes), options.WithCryptoSignerOpts(opts))
+		},
+		"CryptoSigner.Sign": func(opts crypto.SignerOpts) error {
+			_, err := signer.Sign(nil, testMessageBytes, opts)
+			return err
+		},
+	}
+	for name, call := range calls {
+		invocations = 0
+		if err := call(&mldsa.Options{Context: "ctx"}); err == nil || !strings.Contains(err.Error(), "non-empty context is not supported") {
+			t.Errorf("%s: expected error containing 'non-empty context is not supported', got %v", name, err)
+		}
+		if invocations != 0 {
+			t.Errorf("%s: plugin was invoked with a non-empty context", name)
+		}
+		if err := call(&mldsa.Options{}); err != nil {
+			t.Errorf("%s: unexpected error with empty context: %v", name, err)
+		}
+		if invocations != 1 {
+			t.Errorf("%s: plugin invocations with empty context = %d, want 1", name, invocations)
+		}
+	}
+	if errFuncErr == nil {
+		t.Error("CryptoSigner.Sign did not report the rejection to errFunc")
+	}
 }

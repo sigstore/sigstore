@@ -70,11 +70,17 @@ func LoadMLDSASigner(priv *mldsa.PrivateKey) (*MLDSASigner, error) {
 // SignMessage signs the provided message using Pure ML-DSA with an empty context.
 //
 // Passing the WithDigest option with a digest is not supported as ML-DSA handles
-// its own internal message processing. Other options are ignored.
+// its own internal message processing. Non-empty contexts in WithCryptoSignerOpts are
+// rejected. Other options are ignored.
 func (m MLDSASigner) SignMessage(message io.Reader, opts ...SignOption) ([]byte, error) {
 	var digest []byte
+	var signerOpts crypto.SignerOpts
 	for _, opt := range opts {
 		opt.ApplyDigest(&digest)
+		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if mldsaOpts, ok := signerOpts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return nil, errors.New("non-empty context is not supported; use empty context for consistency across backends")
 	}
 	if len(digest) > 0 {
 		return nil, errors.New("WithDigest is not supported for ML-DSA")
@@ -159,14 +165,20 @@ func (m *MLDSAVerifier) PublicKey(_ ...PublicKeyOption) (crypto.PublicKey, error
 // This function returns nil if the verification succeeded, and an error message otherwise.
 //
 // Passing the WithDigest option with a digest is explicitly rejected as ML-DSA does not support
-// pre-hashed message digests. Other options are ignored.
+// pre-hashed message digests. Non-empty contexts in WithCryptoSignerOpts are also rejected.
+// Other options are ignored.
 func (m *MLDSAVerifier) VerifySignature(signature, message io.Reader, opts ...VerifyOption) error {
 	if signature == nil {
 		return errors.New("nil signature passed to VerifySignature")
 	}
 	var digest []byte
+	var signerOpts crypto.SignerOpts
 	for _, opt := range opts {
 		opt.ApplyDigest(&digest)
+		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if mldsaOpts, ok := signerOpts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return errors.New("non-empty context is not supported; use empty context for consistency across backends")
 	}
 	if len(digest) > 0 {
 		return errors.New("WithDigest is not supported for ML-DSA")

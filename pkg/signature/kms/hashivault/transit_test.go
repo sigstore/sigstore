@@ -644,6 +644,24 @@ func TestCryptoSignerRejectsSigningContext(t *testing.T) {
 	}
 }
 
+func TestMLDSAContextIsRejected(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	sv, fake := loadFake(t, key, crypto.Hash(0))
+	message := []byte("message")
+	withContext := options.WithCryptoSignerOpts(&mldsa.Options{Context: "ctx"})
+
+	_, err = sv.SignMessage(bytes.NewReader(message), withContext)
+	assert.ErrorContains(t, err, "non-empty context is not supported")
+	assert.Empty(t, fake.requests)
+
+	sig, err := sv.SignMessage(bytes.NewReader(message), options.WithCryptoSignerOpts(&mldsa.Options{}))
+	require.NoError(t, err)
+	require.NoError(t, sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(message), options.WithCryptoSignerOpts(&mldsa.Options{})))
+	err = sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(message), withContext)
+	assert.ErrorContains(t, err, "non-empty context is not supported")
+}
+
 // TestCreateKeyFallback checks that the Vault enterprise create form is only
 // retried for request-validation failures, never for other errors.
 func TestCreateKeyFallback(t *testing.T) {

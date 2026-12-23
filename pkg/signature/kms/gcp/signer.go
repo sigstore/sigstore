@@ -18,6 +18,8 @@ package gcp
 import (
 	"context"
 	"crypto"
+	"crypto/mldsa"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -67,7 +69,7 @@ func LoadSignerVerifier(defaultCtx context.Context, referenceStr string, opts ..
 //
 // - WithDigest()
 //
-// - WithCryptoSignerOpts()
+// - WithCryptoSignerOpts(): non-empty ML-DSA contexts are rejected
 //
 // All other options are ignored if specified.
 func (g *SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOption) ([]byte, error) {
@@ -85,6 +87,10 @@ func (g *SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOp
 		opt.ApplyContext(&ctx)
 		opt.ApplyDigest(&digest)
 		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+
+	if mldsaOpts, ok := signerOpts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return nil, errors.New("non-empty context is not supported; use empty context for consistency across backends")
 	}
 
 	digest, hf, err := signature.ComputeDigestForSigning(message, signerOpts.HashFunc(), gcpSupportedHashFuncs, opts...)
@@ -125,6 +131,8 @@ func (g *SignerVerifier) PublicKey(opts ...signature.PublicKeyOption) (crypto.Pu
 //
 // - WithDigest()
 //
+// - WithCryptoSignerOpts(): non-empty ML-DSA contexts are rejected for ML-DSA keys
+//
 // All other options are ignored if specified.
 func (g *SignerVerifier) VerifySignature(signature, message io.Reader, opts ...signature.VerifyOption) error {
 	return g.client.verify(signature, message, opts...)
@@ -153,6 +161,9 @@ func (c cryptoSignerWrapper) Public() crypto.PublicKey {
 func (c cryptoSignerWrapper) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	hashFunc := c.hashFunc
 	if opts != nil {
+		if mldsaOpts, ok := opts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+			return nil, errors.New("non-empty context is not supported; use empty context for consistency across backends")
+		}
 		hashFunc = opts.HashFunc()
 	}
 	gcpOptions := []signature.SignOption{

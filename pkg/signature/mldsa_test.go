@@ -178,6 +178,14 @@ func TestMLDSASignerSignOptions(t *testing.T) {
 	if _, err := sv.SignMessage(bytes.NewReader(msg), options.WithDigest(msg)); err == nil || !strings.Contains(err.Error(), "WithDigest is not supported") {
 		t.Errorf("expected error containing 'WithDigest is not supported', got %v", err)
 	}
+
+	if _, err := sv.SignMessage(bytes.NewReader(msg), options.WithCryptoSignerOpts(&mldsa.Options{})); err != nil {
+		t.Errorf("unexpected error with empty context: %v", err)
+	}
+
+	if _, err := sv.SignMessage(bytes.NewReader(msg), options.WithCryptoSignerOpts(&mldsa.Options{Context: "domain-sep"})); err == nil || !strings.Contains(err.Error(), "non-empty context is not supported") {
+		t.Errorf("expected error containing 'non-empty context is not supported', got %v", err)
+	}
 }
 
 func TestMLDSAVerifierOptions(t *testing.T) {
@@ -205,5 +213,13 @@ func TestMLDSAVerifierOptions(t *testing.T) {
 	// VerifySignature with WithDigest should fail
 	if err := sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithDigest(msg)); err == nil || !strings.Contains(err.Error(), "WithDigest is not supported") {
 		t.Errorf("expected error containing 'WithDigest is not supported' in VerifySignature, got %v", err)
+	}
+
+	if err := sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithCryptoSignerOpts(&mldsa.Options{})); err != nil {
+		t.Errorf("unexpected error with empty context: %v", err)
+	}
+
+	if err := sv.VerifySignature(bytes.NewReader(sig), bytes.NewReader(msg), options.WithCryptoSignerOpts(&mldsa.Options{Context: "domain-sep"})); err == nil || !strings.Contains(err.Error(), "non-empty context is not supported") {
+		t.Errorf("expected error containing 'non-empty context is not supported', got %v", err)
 	}
 }

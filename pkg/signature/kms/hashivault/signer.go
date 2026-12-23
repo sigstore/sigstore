@@ -166,8 +166,9 @@ func digestPolicy(pub crypto.PublicKey, requested crypto.Hash, digest []byte) (c
 // this method will compute the digest according to the hash function specified
 // when the HashivaultSigner was created.
 //
-// ML-DSA and pure ED25519 keys ignore the loaded signature.HashFunc and any
-// WithCryptoSignerOpts: their APIs only support raw messages.
+// ML-DSA and pure ED25519 keys ignore the loaded signature.HashFunc and the hash in any
+// WithCryptoSignerOpts: their APIs only support raw messages. Non-empty ML-DSA contexts
+// are rejected.
 //
 // SignMessage recognizes the following Options listed in order of preference:
 //
@@ -182,6 +183,9 @@ func (h SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOpt
 	for _, opt := range opts {
 		opt.ApplyDigest(&digest)
 		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if mldsaOpts, ok := signerOpts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return nil, errors.New("non-empty context is not supported; use empty context for consistency across backends")
 	}
 
 	// The key type is only known remotely, so it gates how the message is digested.
@@ -229,7 +233,7 @@ func (h SignerVerifier) PublicKey(_ ...signature.PublicKeyOption) (crypto.Public
 // - WithDigest(): for pure modes (ML-DSA, pure ED25519) the bytes carry the message
 // when paired with crypto.Hash(0) and are rejected otherwise
 //
-// - WithCryptoSignerOpts()
+// - WithCryptoSignerOpts(): non-empty ML-DSA contexts are rejected
 //
 // All other options are ignored if specified.
 func (h SignerVerifier) VerifySignature(sig, message io.Reader, opts ...signature.VerifyOption) error {
@@ -239,6 +243,9 @@ func (h SignerVerifier) VerifySignature(sig, message io.Reader, opts ...signatur
 	for _, opt := range opts {
 		opt.ApplyDigest(&digest)
 		opt.ApplyCryptoSignerOpts(&signerOpts)
+	}
+	if mldsaOpts, ok := signerOpts.(*mldsa.Options); ok && mldsaOpts.Context != "" {
+		return errors.New("non-empty context is not supported; use empty context for consistency across backends")
 	}
 
 	// The key type is only known remotely; see SignMessage for how it gates the digest.
