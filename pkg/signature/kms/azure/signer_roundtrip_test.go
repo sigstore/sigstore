@@ -30,6 +30,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
 	"github.com/jellydator/ttlcache/v3"
+	"golang.org/x/crypto/cryptobyte"
+	cbasn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // These tests exercise the full SignMessage -> VerifySignature round-trip using
@@ -260,4 +262,258 @@ func TestVerifySignatureECFixedWidthEncoding(t *testing.T) {
 	if err := sv.VerifySignature(bytes.NewReader(sigDER), bytes.NewReader([]byte("msg"))); err != nil {
 		t.Fatalf("expected full-width r||s reconstruction, got error: %v", err)
 	}
+}
+
+func marshalECDSADER(t *testing.T, r, s *big.Int) []byte {
+	t.Helper()
+	var b cryptobyte.Builder
+	b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+		b.AddASN1BigInt(r)
+		b.AddASN1BigInt(s)
+	})
+	der, err := b.Bytes()
+	if err != nil {
+		t.Fatalf("marshaling ECDSA DER: %v", err)
+	}
+	return der
+}
+
+func unmarshalECDSADER(t *testing.T, der []byte) (*big.Int, *big.Int) {
+	t.Helper()
+	var (
+		r, s  = &big.Int{}, &big.Int{}
+		inner cryptobyte.String
+	)
+	input := cryptobyte.String(der)
+	if !input.ReadASN1(&inner, cbasn1.SEQUENCE) ||
+		!input.Empty() ||
+		!inner.ReadASN1Integer(r) ||
+		!inner.ReadASN1Integer(s) ||
+		!inner.Empty() {
+		t.Fatalf("failed to parse valid DER signature")
+	}
+	return r, s
+}
+
+type countingVerifyKVClient struct {
+	*realCryptoKVClient
+	verifyCalls int
+}
+
+func (c *countingVerifyKVClient) Verify(ctx context.Context, name, version string, params azkeys.VerifyParameters, opts *azkeys.VerifyOptions) (azkeys.VerifyResponse, error) {
+	c.verifyCalls++
+	return c.realCryptoKVClient.Verify(ctx, name, version, params, opts)
+}
+
+func TestVerifySignatureRejectsNegativeASN1ECDSACoordinates(t *testing.T) {
+	curves := []struct {
+		name  string
+		curve elliptic.Curve
+	}{
+		{"P256", elliptic.P256()},
+		{"P384", elliptic.P384()},
+		{"P521", elliptic.P521()},
+	}
+
+	msg := []byte("azure kms negative asn1 signature test")
+	for _, tc := range curves {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			if err != nil {
+				t.Fatalf("generating key: %v", err)
+			}
+			client := &countingVerifyKVClient{realCryptoKVClient: &realCryptoKVClient{ec: priv}}
+			sv := newSignerVerifier(t, client)
+
+			validSig, err := sv.SignMessage(bytes.NewReader(msg))
+			if err != nil {
+				t.Fatalf("SignMessage: %v", err)
+			}
+			if err := sv.VerifySignature(bytes.NewReader(validSig), bytes.NewReader(msg)); err != nil {
+				t.Fatalf("valid signature failed verification: %v", err)
+			}
+
+			r, s := unmarshalECDSADER(t, validSig)
+			negR := new(big.Int).Neg(r)
+			negS := new(big.Int).Neg(s)
+
+			cases := []struct {
+				name string
+				sig  []byte
+			}{
+				{"negative_r", marshalECDSADER(t, negR, s)},
+				{"negative_s", marshalECDSADER(t, r, negS)},
+				{"negative_r_and_s", marshalECDSADER(t, negR, negS)},
+			}
+			for _, sub := range cases {
+				t.Run(sub.name, func(t *testing.T) {
+					hashAlg, _, _, err := sv.client.getKeyVaultHashFunc(context.Background())
+					if err != nil {
+						t.Fatalf("getKeyVaultHashFunc: %v", err)
+					}
+					h := hashAlg.New()
+					_, _ = h.Write(msg)
+					if ecdsa.VerifyASN1(&priv.PublicKey, h.Sum(nil), sub.sig) {
+						t.Fatalf("expected crypto/ecdsa.VerifyASN1 to reject %s", sub.name)
+					}
+					beforeCalls := client.verifyCalls
+					err = sv.VerifySignature(bytes.NewReader(sub.sig), bytes.NewReader(msg))
+					if err == nil {
+						t.Fatalf("VerifySignature accepted invalid negative ASN.1 signature (%s)", sub.name)
+					}
+					if client.verifyCalls != beforeCalls {
+						t.Fatalf("expected invalid signature to be rejected before calling Key Vault Verify")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestVerifySignatureRejectsOutOfRangeECDSACoordinates(t *testing.T) {
+	curves := []struct {
+		name  string
+		curve elliptic.Curve
+	}{
+		{"P256", elliptic.P256()},
+		{"P384", elliptic.P384()},
+		{"P521", elliptic.P521()},
+	}
+
+	msg := []byte("azure kms out of range ecdsa coordinate test")
+	for _, tc := range curves {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			if err != nil {
+				t.Fatalf("generating key: %v", err)
+			}
+			client := &countingVerifyKVClient{realCryptoKVClient: &realCryptoKVClient{ec: priv}}
+			sv := newSignerVerifier(t, client)
+
+			params := tc.curve.Params()
+			keyBytes := (params.BitSize + 7) / 8
+			order := params.N
+			one := big.NewInt(1)
+			oversized := new(big.Int).Lsh(one, uint(keyBytes*8)) // keyBytes+1 bytes
+			negOversized := new(big.Int).Neg(oversized)
+
+			cases := []struct {
+				name string
+				r, s *big.Int
+			}{
+				{"oversized_r", oversized, one},
+				{"oversized_s", one, oversized},
+				{"neg_oversized_r", negOversized, one},
+				{"r_equals_order", order, one},
+				{"s_equals_order", one, order},
+				{"r_zero", big.NewInt(0), one},
+				{"s_zero", one, big.NewInt(0)},
+			}
+			if tc.curve == elliptic.P521() {
+				// Fits in 66 bytes (528 bits) but exceeds P-521 order N (< 2^521).
+				aboveP521Order := new(big.Int).Lsh(one, 521)
+				cases = append(cases, struct {
+					name string
+					r, s *big.Int
+				}{"p521_fits_bytes_but_ge_order", aboveP521Order, one})
+			}
+
+			for _, sub := range cases {
+				t.Run(sub.name, func(t *testing.T) {
+					sigDER := marshalECDSADER(t, sub.r, sub.s)
+					beforeCalls := client.verifyCalls
+					err := sv.VerifySignature(bytes.NewReader(sigDER), bytes.NewReader(msg))
+					if err == nil {
+						t.Fatalf("VerifySignature accepted out-of-range ECDSA signature (%s)", sub.name)
+					}
+					if client.verifyCalls != beforeCalls {
+						t.Fatalf("expected out-of-range signature to be rejected before calling Key Vault Verify")
+					}
+				})
+			}
+		})
+	}
+}
+
+type malformedRespKVClient struct {
+	testKVClient
+	keyBundle azkeys.KeyBundle
+	rawSign   []byte
+	verifyRes azkeys.VerifyResponse
+}
+
+func (c *malformedRespKVClient) GetKey(_ context.Context, _, _ string, _ *azkeys.GetKeyOptions) (azkeys.GetKeyResponse, error) {
+	return azkeys.GetKeyResponse{KeyBundle: c.keyBundle}, nil
+}
+
+func (c *malformedRespKVClient) Sign(_ context.Context, _, _ string, _ azkeys.SignParameters, _ *azkeys.SignOptions) (azkeys.SignResponse, error) {
+	return azkeys.SignResponse{KeyOperationResult: azkeys.KeyOperationResult{Result: c.rawSign}}, nil
+}
+
+func (c *malformedRespKVClient) Verify(_ context.Context, _, _ string, _ azkeys.VerifyParameters, _ *azkeys.VerifyOptions) (azkeys.VerifyResponse, error) {
+	return c.verifyRes, nil
+}
+
+func TestNilSignatureAndMalformedVaultResponses(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+	msg := []byte("nil and malformed test")
+
+	t.Run("nil_signature_reader", func(t *testing.T) {
+		sv := newSignerVerifier(t, &realCryptoKVClient{ec: priv})
+		if err := sv.VerifySignature(nil, bytes.NewReader(msg)); err == nil {
+			t.Fatalf("expected error for nil signature reader")
+		}
+	})
+
+	t.Run("nil_verify_result_value", func(t *testing.T) {
+		key, err := generatePublicKey("EC")
+		if err != nil {
+			t.Fatalf("generating public key: %v", err)
+		}
+		sv := newSignerVerifier(t, &malformedRespKVClient{
+			keyBundle: azkeys.KeyBundle{Key: &key},
+			verifyRes: azkeys.VerifyResponse{}, // Value is nil
+		})
+		sigDER := marshalECDSADER(t, big.NewInt(1), big.NewInt(1))
+		if err := sv.VerifySignature(bytes.NewReader(sigDER), bytes.NewReader(msg)); err == nil {
+			t.Fatalf("expected error when Key Vault returns nil VerifyResponse.Value")
+		}
+	})
+
+	t.Run("nil_key_in_bundle", func(t *testing.T) {
+		sv := newSignerVerifier(t, &malformedRespKVClient{
+			keyBundle: azkeys.KeyBundle{Key: nil},
+		})
+		if _, err := sv.PublicKey(); err == nil {
+			t.Fatalf("expected error when Key Vault returns nil Key")
+		}
+	})
+
+	t.Run("nil_kty_in_key", func(t *testing.T) {
+		sv := newSignerVerifier(t, &malformedRespKVClient{
+			keyBundle: azkeys.KeyBundle{Key: &azkeys.JSONWebKey{}},
+		})
+		if _, err := sv.PublicKey(); err == nil {
+			t.Fatalf("expected error when Key Vault returns nil Kty")
+		}
+	})
+
+	t.Run("invalid_raw_ec_sig_length_on_sign", func(t *testing.T) {
+		key, err := generatePublicKey("EC")
+		if err != nil {
+			t.Fatalf("generating public key: %v", err)
+		}
+		for _, raw := range [][]byte{nil, {}, {0x01, 0x02, 0x03}} {
+			sv := newSignerVerifier(t, &malformedRespKVClient{
+				keyBundle: azkeys.KeyBundle{Key: &key},
+				rawSign:   raw,
+			})
+			if _, err := sv.SignMessage(bytes.NewReader(msg)); err == nil {
+				t.Fatalf("expected error for raw ECDSA signature of length %d", len(raw))
+			}
+		}
+	})
 }
