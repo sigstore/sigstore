@@ -161,21 +161,26 @@ func (a *azureVaultClient) fetchPublicKey(ctx context.Context) (crypto.PublicKey
 	}
 
 	key := keyBundle.Key
-	keyType := key.Kty
+	if key == nil || key.Kty == nil {
+		return nil, errors.New("public key: missing key or key type")
+	}
 
 	// Azure Key Vault allows keys to be stored in either default Key Vault storage
 	// or in managed HSMs. If the key is stored in a HSM, the key type is suffixed
 	// with "-HSM". Since this suffix is specific to Azure Key Vault, it needs
 	// be stripped from the key type before attempting to represent the key
 	// with a go-jose/JSONWebKey struct.
-	switch *keyType {
+	keyCopy := *key
+	switch *key.Kty {
 	case azkeys.KeyTypeECHSM:
-		*key.Kty = azkeys.KeyTypeEC
+		kty := azkeys.KeyTypeEC
+		keyCopy.Kty = &kty
 	case azkeys.KeyTypeRSAHSM:
-		*key.Kty = azkeys.KeyTypeRSA
+		kty := azkeys.KeyTypeRSA
+		keyCopy.Kty = &kty
 	}
 
-	jwkJSON, err := json.Marshal(*key)
+	jwkJSON, err := json.Marshal(keyCopy)
 	if err != nil {
 		return nil, fmt.Errorf("encoding the jsonWebKey: %w", err)
 	}
@@ -214,6 +219,9 @@ func (a *azureVaultClient) public(ctx context.Context) (crypto.PublicKey, error)
 	item := a.keyCache.Get(cacheKey, ttlcache.WithLoader[string, crypto.PublicKey](loader))
 	if lerr != nil {
 		return nil, lerr
+	}
+	if item == nil {
+		return nil, errors.New("unable to retrieve public key from cache")
 	}
 	return item.Value(), nil
 }
@@ -341,7 +349,7 @@ func (a *azureVaultClient) verify(ctx context.Context, signature, hash []byte) e
 		return fmt.Errorf("verify: %w", err)
 	}
 
-	if !*result.Value {
+	if result.Value == nil || !*result.Value {
 		return errors.New("failed vault verification")
 	}
 

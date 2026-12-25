@@ -109,9 +109,15 @@ func (a *SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOp
 
 	if signatureRequiresECWrapping {
 		l := len(rawSig)
+		if l == 0 || l%2 != 0 {
+			return nil, fmt.Errorf("invalid raw ECDSA signature length: %d", l)
+		}
 		r, s := &big.Int{}, &big.Int{}
 		r.SetBytes(rawSig[0 : l/2])
 		s.SetBytes(rawSig[l/2:])
+		if r.Sign() <= 0 || s.Sign() <= 0 {
+			return nil, errors.New("invalid raw ECDSA signature values")
+		}
 
 		// Convert the concatenated r||s byte string to an ASN.1 sequence
 		// This logic is borrowed from https://cs.opensource.google/go/go/+/refs/tags/go1.17.3:src/crypto/ecdsa/ecdsa.go;l=121
@@ -145,6 +151,9 @@ func (a *SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOp
 //
 // All other options are ignored if specified.
 func (a *SignerVerifier) VerifySignature(sig, message io.Reader, opts ...signature.VerifyOption) error {
+	if sig == nil {
+		return errors.New("nil signature passed to VerifySignature")
+	}
 	hashFunc, _, signatureRequiresECWrapping, err := a.client.getKeyVaultHashFunc(a.defaultCtx)
 	if err != nil {
 		return err
@@ -195,7 +204,18 @@ func (a *SignerVerifier) VerifySignature(sig, message io.Reader, opts ...signatu
 		if !ok {
 			return fmt.Errorf("expected ECDSA public key, got %T", pub)
 		}
-		keyBytes := (ecPub.Curve.Params().BitSize + 7) / 8
+		if ecPub.Curve == nil || ecPub.Curve.Params() == nil || ecPub.Curve.Params().N == nil {
+			return errors.New("invalid ECDSA public key curve")
+		}
+		params := ecPub.Curve.Params()
+		order := params.N
+		if r.Sign() <= 0 || s.Sign() <= 0 || r.Cmp(order) >= 0 || s.Cmp(order) >= 0 {
+			return errors.New("parsing signature: ECDSA signature values out of range")
+		}
+		keyBytes := (params.BitSize + 7) / 8
+		if (r.BitLen()+7)/8 > keyBytes || (s.BitLen()+7)/8 > keyBytes {
+			return errors.New("parsing signature: ECDSA signature values exceed curve size")
+		}
 
 		sigBytes = make([]byte, 2*keyBytes)
 		r.FillBytes(sigBytes[:keyBytes])
