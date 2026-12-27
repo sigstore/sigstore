@@ -181,3 +181,40 @@ func TestECDSAVerifySignatureFailures(t *testing.T) {
 		t.Fatalf("expected IEEE_P1363 validation error, got %v", err)
 	}
 }
+
+func TestECDSAVerifyIEEEP1363Width(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("unexpected error generating key: %v", err)
+	}
+	verifier, err := LoadECDSAVerifier(&key.PublicKey, crypto.SHA256)
+	if err != nil {
+		t.Fatalf("unexpected error loading verifier: %v", err)
+	}
+
+	msg := []byte("hello")
+	digest := sha256.Sum256(msg)
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("unexpected error signing: %v", err)
+	}
+
+	encode := func(width int) []byte {
+		sig := make([]byte, 2*width)
+		r.FillBytes(sig[:width])
+		s.FillBytes(sig[width:])
+		return sig
+	}
+
+	// 32 bytes per coordinate is the only valid P1363 width for P-256.
+	if err := verifier.VerifySignature(bytes.NewReader(encode(32)), bytes.NewReader(msg)); err != nil {
+		t.Fatalf("unexpected error verifying P1363 signature: %v", err)
+	}
+
+	for _, width := range []int{33, 40, 48, 66} {
+		err := verifier.VerifySignature(bytes.NewReader(encode(width)), bytes.NewReader(msg))
+		if err == nil || !strings.Contains(err.Error(), "Invalid IEEE_P1363 encoded bytes") {
+			t.Fatalf("expected %d-byte signature to be rejected, got %v", 2*width, err)
+		}
+	}
+}
