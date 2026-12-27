@@ -199,12 +199,15 @@ func (e ECDSAVerifier) VerifySignature(signature, message io.Reader, opts ...Ver
 			return errors.New("invalid signature when validating ASN.1 encoded signature")
 		}
 	} else {
-		// deal with IEEE P1363 encoding of signatures
-		if len(sigBytes) == 0 || len(sigBytes) > 132 || len(sigBytes)%2 != 0 {
+		// deal with IEEE P1363 encoding of signatures. P1363 is fixed width:
+		// r and s are each left-padded to the byte length of the curve, so any
+		// other length is not a valid encoding for this key.
+		byteLen := (e.publicKey.Curve.Params().BitSize + 7) / 8
+		if len(sigBytes) != 2*byteLen {
 			return errors.New("ecdsa: Invalid IEEE_P1363 encoded bytes")
 		}
-		r := new(big.Int).SetBytes(sigBytes[:len(sigBytes)/2])
-		s := new(big.Int).SetBytes(sigBytes[len(sigBytes)/2:])
+		r := new(big.Int).SetBytes(sigBytes[:byteLen])
+		s := new(big.Int).SetBytes(sigBytes[byteLen:])
 		if !ecdsa.Verify(e.publicKey, digest, r, s) {
 			return errors.New("invalid signature when validating IEEE_P1363 encoded signature")
 		}
