@@ -20,6 +20,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -222,6 +223,9 @@ func retryAfterDelay(resp *http.Response) time.Duration {
 	if seconds, err := strconv.Atoi(value); err == nil {
 		if seconds <= 0 {
 			return 0
+		}
+		if int64(seconds) > math.MaxInt64/int64(time.Second) {
+			return time.Duration(math.MaxInt64)
 		}
 		return time.Duration(seconds) * time.Second
 	}
