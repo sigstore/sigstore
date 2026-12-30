@@ -722,3 +722,54 @@ func TestEd25519RejectsSmallOrderKeyAndR(t *testing.T) {
 	assert.Contains(t, err.Error(), "small-order R")
 	assert.Empty(t, fake.requests)
 }
+
+// TestPublicKeyHonorsPinnedKeyVersion checks that a SignerVerifier pinned to a key
+// version reports that version's public key, the one its sign and verify requests
+// use, rather than the key's latest version.
+func TestPublicKeyHonorsPinnedKeyVersion(t *testing.T) {
+	v1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	v2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	entry := func(k *ecdsa.PrivateKey) map[string]any {
+		pemBytes, err := cryptoutils.MarshalPublicKeyToPEM(k.Public())
+		require.NoError(t, err)
+		return map[string]any{"name": "P-256", "public_key": string(pemBytes)}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/transit/keys/test-key", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"latest_version": 2,
+			"keys":           map[string]any{"1": entry(v1), "2": entry(v2)},
+		}}))
+	}))
+	t.Cleanup(server.Close)
+
+	load := func(opts ...signature.RPCOption) *SignerVerifier {
+		t.Helper()
+		opts = append(opts, options.WithRPCAuthOpts(options.RPCAuth{Address: server.URL, Token: "test-token"}))
+		sv, err := LoadSignerVerifier("hashivault://test-key", crypto.SHA256, opts...)
+		require.NoError(t, err)
+		return sv
+	}
+
+	pub, err := load(options.WithKeyVersion("1")).PublicKey()
+	require.NoError(t, err)
+	assert.NoError(t, cryptoutils.EqualKeys(v1.Public(), pub))
+
+	pub, err = load(options.WithKeyVersion("2")).PublicKey()
+	require.NoError(t, err)
+	assert.NoError(t, cryptoutils.EqualKeys(v2.Public(), pub))
+
+	// Without a pin the latest version is still reported.
+	pub, err = load().PublicKey()
+	require.NoError(t, err)
+	assert.NoError(t, cryptoutils.EqualKeys(v2.Public(), pub))
+
+	// A pinned version the key does not have is an error, not a different key.
+	_, err = load(options.WithKeyVersion("3")).PublicKey()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "key version 3")
+}
