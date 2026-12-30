@@ -324,6 +324,64 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSignerSignMessageRoundTrip(t *testing.T) {
+	data := []byte("my good data to be signed!")
+
+	for _, tt := range []struct {
+		name string
+		pub  string
+		priv string
+	}{
+		{
+			name: "rsa",
+			pub:  sshPublicKey,
+			priv: sshPrivateKey,
+		},
+		{
+			name: "ed25519",
+			pub:  ed25519PublicKey,
+			priv: ed25519PrivateKey,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := ssh.ParsePrivateKey([]byte(tt.priv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			as, ok := s.(ssh.AlgorithmSigner)
+			if !ok {
+				t.Fatalf("private key %T is not a ssh.AlgorithmSigner", s)
+			}
+			signer := &Signer{signer: as}
+
+			armored, err := signer.SignMessage(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := signer.VerifySignature(bytes.NewReader(armored), bytes.NewReader(data)); err != nil {
+				t.Errorf("VerifySignature: %v", err)
+			}
+
+			pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(tt.pub))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Verify(bytes.NewReader(data), armored, pub); err != nil {
+				t.Errorf("Verify: %v", err)
+			}
+
+			decoded, err := Decode(armored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decoded.signature.Format == ssh.KeyAlgoRSA {
+				t.Errorf("signature format is %q, which PROTOCOL.sshsig does not allow for RSA keys", decoded.signature.Format)
+			}
+		})
+	}
+}
+
 func write(t *testing.T, d []byte, fp ...string) string {
 	p := filepath.Join(fp...)
 	if err := os.WriteFile(p, d, 0o600); err != nil {
