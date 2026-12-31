@@ -248,9 +248,16 @@ func (h *hashivaultClient) fetchPublicKey(_ context.Context) (crypto.PublicKey, 
 		return nil, fmt.Errorf("format of 'latest_version' is not json.Number")
 	}
 
-	keyData, ok := keys[string(keyVersion)]
+	// sign sends key_version and verify builds the vault:v<n>: signature prefix from
+	// the pinned version, so the public key has to come from that version too.
+	version := string(keyVersion)
+	if h.keyVersion > 0 {
+		version = strconv.FormatUint(h.keyVersion, 10)
+	}
+
+	keyData, ok := keys[version]
 	if !ok {
-		return nil, errors.New("failed to read transit key keys: corrupted response")
+		return nil, fmt.Errorf("transit key has no key version %s", version)
 	}
 
 	keyMap, ok := keyData.(map[string]any)
